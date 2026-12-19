@@ -4,7 +4,7 @@ A modern, high-precision, cross-platform audio analyzer and acoustic measurement
 
 This project is a complete modern rewrite of the original **XiVero MusicScope v2.1.0** audio analyzer, re-implemented from the ground up as a clean, local-first, open-source desktop application targeting **Windows**, **macOS** (Apple Silicon & Intel), and **Linux**.
 
-![MusicScope.NET](assets/dotnet_rewrite.png)
+![MusicScope.NET](assets/dotnet_rewrite.jpg)
 
 ---
 
@@ -43,7 +43,7 @@ MusicScope.NET is engineered for 1:1 visual and mathematical parity with the ori
 
 | MusicScope.NET (.NET 10 / AvaloniaUI) | Original XiVero MusicScope v2.1.0 (Java) |
 | :---: | :---: |
-| [![MusicScope.NET](assets/dotnet_rewrite.png)](assets/dotnet_rewrite.png) | [![Original XiVero MusicScope](assets/original_java_app.jpg)](assets/original_java_app.jpg) |
+| [![MusicScope.NET](assets/dotnet_rewrite.jpg)](assets/dotnet_rewrite.jpg) | [![Original XiVero MusicScope](assets/original_java_app.jpg)](assets/original_java_app.jpg) |
 
 *Side-by-side comparison of MusicScope.NET and the original XiVero release analyzing the same 16-bit / 44.1 kHz FLAC recording, demonstrating matching True Peak & RMS levels, S-Mode loudness histogram, polar history dial, Mid/Side goniometer, and spectrogram waterfall.*
 
