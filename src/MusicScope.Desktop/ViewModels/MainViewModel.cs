@@ -7,6 +7,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MusicScope.Audio;
+using MusicScope.Audio.Playback;
 using MusicScope.Core;
 using MusicScope.Core.Hardware;
 using MusicScope.Network;
@@ -14,12 +15,21 @@ using MusicScope.Reporting;
 
 namespace MusicScope.Desktop.ViewModels;
 
-public partial class MainViewModel : ViewModelBase
+public partial class MainViewModel : ViewModelBase, IDisposable
 {
     private readonly IAudioDecoder _decoder;
+    private readonly AudioPlaybackController _playbackController;
     private readonly DawSocketServer _dawServer;
+    private readonly object _playbackEngineLock = new();
     private AudioAnalysisEngine? _liveEngine;
+    private AudioAnalysisEngine? _playbackEngine;
+    private AudioFileInfo? _playbackInfo;
+    private string _playbackTitle = string.Empty;
+    private string _playbackFilePath = string.Empty;
+    private System.Diagnostics.Stopwatch? _playbackUiStopwatch;
+    private long _lastPlaybackUiUpdateMs;
     private CancellationTokenSource? _analysisCts;
+    private bool _disposed;
 
     [ObservableProperty]
     private string _appVersion = GetAppVersion();
@@ -34,10 +44,42 @@ public partial class MainViewModel : ViewModelBase
     private string _formatDetails = "Select an audio file or connect DAW via TCP port 8989";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStopPlayback))]
     private bool _isAnalyzing;
 
     [ObservableProperty]
     private double _analysisProgress;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPlaying))]
+    [NotifyPropertyChangedFor(nameof(IsPaused))]
+    [NotifyPropertyChangedFor(nameof(IsPlaybackActive))]
+    [NotifyPropertyChangedFor(nameof(CanStopPlayback))]
+    [NotifyPropertyChangedFor(nameof(PlayPauseToolTip))]
+    private AudioPlaybackState _playbackState = AudioPlaybackState.Stopped;
+
+    public bool IsPlaying => PlaybackState == AudioPlaybackState.Playing;
+    public bool IsPaused => PlaybackState == AudioPlaybackState.Paused;
+    public bool IsPlaybackActive => PlaybackState != AudioPlaybackState.Stopped;
+    public bool CanStopPlayback => IsPlaybackActive || IsAnalyzing;
+
+    public string PlayPauseToolTip => PlaybackState switch
+    {
+        AudioPlaybackState.Playing => "Pause real-time playback",
+        AudioPlaybackState.Paused => "Resume real-time playback",
+        _ => "Play audio file with real-time measurements (PCM & DSD)"
+    };
+
+    [ObservableProperty]
+    private double _playbackVolume = 1.0;
+
+    partial void OnPlaybackVolumeChanged(double value)
+    {
+        _playbackController.Volume = (float)Math.Clamp(value, 0.0, 1.0);
+    }
+
+    [ObservableProperty]
+    private string _playbackStatusText = string.Empty;
 
     [ObservableProperty]
     private double? _hoverFrequency;
@@ -241,9 +283,20 @@ public partial class MainViewModel : ViewModelBase
 
     public FullAnalysisReport? CurrentReport { get; private set; }
 
-    public MainViewModel()
+    public MainViewModel() : this(new UniversalAudioDecoder(), null)
     {
-        _decoder = new UniversalAudioDecoder();
+    }
+
+    public MainViewModel(IAudioDecoder decoder, IAudioOutput? audioOutput = null)
+    {
+        _decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
+        _playbackController = new AudioPlaybackController(_decoder, audioOutput);
+        _playbackController.Volume = (float)_playbackVolume;
+        _playbackController.StateChanged += HandlePlaybackStateChanged;
+        _playbackController.SamplesPlayed += OnPlaybackSamplesPlayed;
+        _playbackController.PlaybackFinished += OnPlaybackFinished;
+        _playbackController.ErrorOccurred += OnPlaybackError;
+
         _dawServer = new DawSocketServer();
 
         _dawServer.ConnectionStateChanged += (s, connected) =>
@@ -277,16 +330,192 @@ public partial class MainViewModel : ViewModelBase
     }
 
     [RelayCommand]
+    public async Task LoadFileAsync(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        _analysisCts?.Cancel();
+        await _playbackController.StopAsync();
+
+        ResetMeasurementState(path);
+        CurrentReport = null;
+        PlaybackStatusText = string.Empty;
+
+        // Clear stale summary/chart data from any previously loaded track
+        IntegratedLoudness = -70.0;
+        LoudnessRange = 0.0;
+        SamplePeakLeft = -100.0;
+        SamplePeakRight = -100.0;
+        TruePeakLeft = -100.0;
+        TruePeakRight = -100.0;
+        RmsLeft = -100.0;
+        RmsRight = -100.0;
+        CrestFactor = 0.0;
+        DynamicRange = 0.0;
+        Plr = 0.0;
+        PhaseCorrelation = 1.0;
+        MidLevel = -100.0;
+        SideLevel = -100.0;
+        SpectrumMagnitudes = null;
+        InstantSpectrumMagnitudes = null;
+        LinearSpectrum = null;
+        LogSpectrum = null;
+        GoniometerPointsX = null;
+        GoniometerPointsY = null;
+
+        try
+        {
+            var info = await _decoder.ProbeAsync(path);
+            ApplyAudioFileInfo(info);
+        }
+        catch (Exception ex)
+        {
+            FormatDetails = $"Error loading file: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
     public async Task AnalyzeFileAsync(string path)
     {
         if (!File.Exists(path))
             return;
+
+        await _playbackController.StopAsync();
 
         _analysisCts?.Cancel();
         _analysisCts = new CancellationTokenSource();
         var ct = _analysisCts.Token;
 
         IsAnalyzing = true;
+        ResetMeasurementState(path);
+        PlaybackStatusText = string.Empty;
+
+        bool completed = false;
+        try
+        {
+            var info = await _decoder.ProbeAsync(path, ct);
+            ApplyAudioFileInfo(info);
+
+            var engine = new AudioAnalysisEngine(info.SampleRate, info.ChannelCount, info.TotalFrames, SelectedAnalysisMode);
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long lastUiUpdateMs = 0;
+
+            await _decoder.DecodeAsync(info, (chunk, channels, sRate, progress) =>
+            {
+                engine.ProcessAudioBlock(chunk.Span);
+
+                long now = sw.ElapsedMilliseconds;
+                if (now - lastUiUpdateMs >= 25) // ~40 FPS real-time visual update
+                {
+                    lastUiUpdateMs = now;
+                    var snapshot = engine.GetRealtimeSnapshot(progress);
+                    Dispatcher.UIThread.Post(() => UpdateFromSnapshot(snapshot));
+                }
+                return Task.CompletedTask;
+            }, ct);
+
+            var report = engine.GenerateReport(TrackTitle, path, info.FormatName, info.Duration, info.BitDepth);
+            CurrentReport = report;
+            completed = true;
+            await Dispatcher.UIThread.InvokeAsync(() => UpdateFromReport(report, completed: true));
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            FormatDetails = $"Error analyzing file: {ex.Message}";
+        }
+        finally
+        {
+            IsAnalyzing = false;
+            if (completed)
+            {
+                AnalysisProgress = 100.0;
+                TrackProgress = 1.0;
+            }
+        }
+    }
+
+    [RelayCommand]
+    public async Task PlayFileAsync(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        _analysisCts?.Cancel();
+        await _playbackController.StopAsync();
+
+        ResetMeasurementState(path);
+        PlaybackStatusText = "Loading...";
+
+        try
+        {
+            var info = await _decoder.ProbeAsync(path);
+            ApplyAudioFileInfo(info);
+
+            var engine = new AudioAnalysisEngine(info.SampleRate, info.ChannelCount, info.TotalFrames, SelectedAnalysisMode);
+            lock (_playbackEngineLock)
+            {
+                _playbackEngine = engine;
+                _playbackInfo = info;
+                _playbackTitle = TrackTitle;
+                _playbackFilePath = path;
+                _playbackUiStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                _lastPlaybackUiUpdateMs = 0;
+            }
+
+            string totalStr = ReportExporter.FormatDuration(info.Duration);
+            PlaybackStatusText = $"Playing 00:00 / {totalStr}";
+
+            await _playbackController.StartAsync(info);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            PlaybackStatusText = string.Empty;
+            FormatDetails = $"Error playing file: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task TogglePlayPauseAsync()
+    {
+        if (_playbackController.State == AudioPlaybackState.Playing)
+        {
+            _playbackController.Pause();
+            return;
+        }
+
+        if (_playbackController.State == AudioPlaybackState.Paused)
+        {
+            _playbackController.Resume();
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(FilePath) && File.Exists(FilePath))
+        {
+            await PlayFileAsync(FilePath);
+        }
+    }
+
+    [RelayCommand]
+    public async Task StopPlaybackAsync()
+    {
+        if (_playbackController.State != AudioPlaybackState.Stopped)
+        {
+            await _playbackController.StopAsync();
+            return;
+        }
+
+        if (IsAnalyzing)
+        {
+            _analysisCts?.Cancel();
+        }
+    }
+
+    private void ResetMeasurementState(string path)
+    {
         AnalysisProgress = 0.0;
         TrackProgress = 0.0;
         MomentaryCurrent = -60.0;
@@ -314,56 +543,140 @@ public partial class MainViewModel : ViewModelBase
         LraHigh = -70.0;
         FilePath = path;
         TrackTitle = Path.GetFileNameWithoutExtension(path);
+    }
 
-        try
+    private void ApplyAudioFileInfo(AudioFileInfo info)
+    {
+        double displayRate = info.ContainerSampleRate > 0 ? info.ContainerSampleRate : info.SampleRate;
+        string durationStr = ReportExporter.FormatDuration(info.Duration);
+        FormatDetails = $"{info.FormatName} | {displayRate:0} Hz | {info.ChannelCount} Channels | {info.BitDepth}-bit | {durationStr}";
+        SampleRate = info.SampleRate;
+        ContainerSampleRate = displayRate;
+        FormatName = info.FormatName;
+        BitDepth = info.BitDepth;
+        IsDsd = info.IsDsd ||
+                info.FormatName.Contains("DSD", StringComparison.OrdinalIgnoreCase) ||
+                info.FormatName.Contains("DSF", StringComparison.OrdinalIgnoreCase) ||
+                info.FormatName.Contains("DFF", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void HandlePlaybackStateChanged(AudioPlaybackState state)
+    {
+        Dispatcher.UIThread.Post(() =>
         {
-            var info = await _decoder.ProbeAsync(path, ct);
-            double displayRate = info.ContainerSampleRate > 0 ? info.ContainerSampleRate : info.SampleRate;
-            string durationStr = ReportExporter.FormatDuration(info.Duration);
-            FormatDetails = $"{info.FormatName} | {displayRate:0} Hz | {info.ChannelCount} Channels | {info.BitDepth}-bit | {durationStr}";
-            SampleRate = info.SampleRate;
-            ContainerSampleRate = displayRate;
-            FormatName = info.FormatName;
-            BitDepth = info.BitDepth;
-            IsDsd = info.IsDsd ||
-                    info.FormatName.Contains("DSD", StringComparison.OrdinalIgnoreCase) ||
-                    info.FormatName.Contains("DSF", StringComparison.OrdinalIgnoreCase) ||
-                    info.FormatName.Contains("DFF", StringComparison.OrdinalIgnoreCase);
+            PlaybackState = state;
+            UpdatePlaybackStatusText(state, _playbackController.Position, _playbackController.Duration);
+        });
+    }
 
-            var engine = new AudioAnalysisEngine(info.SampleRate, info.ChannelCount, info.TotalFrames, SelectedAnalysisMode);
+    private void OnPlaybackSamplesPlayed(PlaybackSamplesArgs args)
+    {
+        AudioRealtimeSnapshot? snapshot = null;
+        TimeSpan duration;
+        lock (_playbackEngineLock)
+        {
+            var engine = _playbackEngine;
+            if (engine == null)
+                return;
 
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            long lastUiUpdateMs = 0;
+            engine.ProcessAudioBlock(args.InterleavedSamples.Span);
+            duration = _playbackInfo?.Duration ?? TimeSpan.Zero;
 
-            await _decoder.DecodeAsync(info, (chunk, channels, sRate, progress) =>
+            var sw = _playbackUiStopwatch;
+            long now = sw?.ElapsedMilliseconds ?? 0;
+            if (now - _lastPlaybackUiUpdateMs >= 25)
             {
-                engine.ProcessAudioBlock(chunk.Span);
+                _lastPlaybackUiUpdateMs = now;
+                snapshot = engine.GetRealtimeSnapshot(args.ProgressFraction);
+            }
+        }
 
-                long now = sw.ElapsedMilliseconds;
-                if (now - lastUiUpdateMs >= 25) // ~40 FPS real-time visual update
+        if (snapshot != null)
+        {
+            TimeSpan position = args.Position;
+            Dispatcher.UIThread.Post(() =>
+            {
+                UpdateFromSnapshot(snapshot);
+                if (PlaybackState != AudioPlaybackState.Stopped)
                 {
-                    lastUiUpdateMs = now;
-                    var snapshot = engine.GetRealtimeSnapshot(progress);
-                    Dispatcher.UIThread.Post(() => UpdateFromSnapshot(snapshot));
+                    UpdatePlaybackStatusText(PlaybackState, position, duration);
                 }
-                return Task.CompletedTask;
-            }, ct);
+            });
+        }
+    }
 
-            var report = engine.GenerateReport(TrackTitle, path, info.FormatName, info.Duration, info.BitDepth);
+    private void OnPlaybackFinished(bool completedNormally)
+    {
+        AudioAnalysisEngine? engine;
+        AudioFileInfo? info;
+        string title;
+        string path;
+        lock (_playbackEngineLock)
+        {
+            engine = _playbackEngine;
+            info = _playbackInfo;
+            title = _playbackTitle;
+            path = _playbackFilePath;
+            _playbackEngine = null;
+            _playbackInfo = null;
+            _playbackUiStopwatch = null;
+        }
+
+        if (engine != null && info != null)
+        {
+            var report = engine.GenerateReport(title, path, info.FormatName, info.Duration, info.BitDepth);
             CurrentReport = report;
-            await Dispatcher.UIThread.InvokeAsync(() => UpdateFromReport(report));
+            Dispatcher.UIThread.Post(() =>
+            {
+                UpdateFromReport(report, completed: completedNormally);
+                PlaybackStatusText = string.Empty;
+            });
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
+        else
         {
-            FormatDetails = $"Error analyzing file: {ex.Message}";
+            Dispatcher.UIThread.Post(() => PlaybackStatusText = string.Empty);
         }
-        finally
+    }
+
+    private void OnPlaybackError(Exception ex)
+    {
+        Dispatcher.UIThread.Post(() =>
         {
-            IsAnalyzing = false;
-            AnalysisProgress = 100.0;
-            TrackProgress = 1.0;
+            PlaybackStatusText = string.Empty;
+            FormatDetails = $"Error playing file: {ex.Message}";
+        });
+    }
+
+    private void UpdatePlaybackStatusText(AudioPlaybackState state, TimeSpan position, TimeSpan duration)
+    {
+        if (state == AudioPlaybackState.Stopped)
+        {
+            PlaybackStatusText = string.Empty;
+            return;
         }
+
+        string label = state == AudioPlaybackState.Paused ? "Paused" : "Playing";
+        string posStr = ReportExporter.FormatDuration(position);
+        string durStr = ReportExporter.FormatDuration(duration);
+        PlaybackStatusText = duration > TimeSpan.Zero
+            ? $"{label} {posStr} / {durStr}"
+            : $"{label} {posStr}";
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _analysisCts?.Cancel();
+        _playbackController.StateChanged -= HandlePlaybackStateChanged;
+        _playbackController.SamplesPlayed -= OnPlaybackSamplesPlayed;
+        _playbackController.PlaybackFinished -= OnPlaybackFinished;
+        _playbackController.ErrorOccurred -= OnPlaybackError;
+        _playbackController.Dispose();
+        _ = _dawServer.StopAsync();
+        _analysisCts?.Dispose();
     }
 
     private void UpdateFromSnapshot(AudioRealtimeSnapshot s)
@@ -494,7 +807,7 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private void UpdateFromReport(FullAnalysisReport r)
+    private void UpdateFromReport(FullAnalysisReport r, bool completed = true)
     {
         IntegratedLoudness = r.Loudness.IntegratedLoudness;
         MomentaryCurrent = -60.0;
@@ -549,7 +862,11 @@ public partial class MainViewModel : ViewModelBase
         StereoDensityCloud = r.Stereo.DensityCloud;
         GoniometerPointsX = null;
         GoniometerPointsY = null;
-        TrackProgress = 1.0;
+        if (completed)
+        {
+            TrackProgress = 1.0;
+            AnalysisProgress = 100.0;
+        }
     }
 
     [RelayCommand]
@@ -585,6 +902,6 @@ public partial class MainViewModel : ViewModelBase
         {
             return $"v{v.Major}.{v.Minor}.{v.Build}";
         }
-        return "v1.5.0";
+        return "v1.6.0";
     }
 }

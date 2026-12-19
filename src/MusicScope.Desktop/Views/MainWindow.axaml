@@ -36,6 +36,44 @@
                             <TextBlock Text="📁 Open Audio File" FontSize="12"/>
                         </StackPanel>
                     </Button>
+                    <Button Name="StopPlaybackBtn"
+                            Click="OnStopPlaybackClick"
+                            IsEnabled="{Binding CanStopPlayback}"
+                            Background="#161B22"
+                            Foreground="#F0F6FC"
+                            Padding="8,5"
+                            CornerRadius="4"
+                            AutomationProperties.Name="Stop"
+                            ToolTip.Tip="Stop playback or analysis">
+                        <Image Name="StopPlaybackIcon"
+                               Source="avares://MusicScope.Desktop/Assets/stop.png"
+                               Width="16"
+                               Height="16"
+                               VerticalAlignment="Center"/>
+                    </Button>
+                    <Button Name="PlayPauseBtn"
+                            Click="OnPlayPauseClick"
+                            Background="#161B22"
+                            Foreground="#F0F6FC"
+                            Padding="8,5"
+                            CornerRadius="4"
+                            AutomationProperties.Name="Play or Pause"
+                            ToolTip.Tip="{Binding PlayPauseToolTip}">
+                        <Panel Width="16" Height="16">
+                            <Image Name="PlayIcon"
+                                   Source="avares://MusicScope.Desktop/Assets/play.png"
+                                   Width="16"
+                                   Height="16"
+                                   IsVisible="{Binding !IsPlaying}"
+                                   VerticalAlignment="Center"/>
+                            <Image Name="PauseIcon"
+                                   Source="avares://MusicScope.Desktop/Assets/pause.png"
+                                   Width="16"
+                                   Height="16"
+                                   IsVisible="{Binding IsPlaying}"
+                                   VerticalAlignment="Center"/>
+                        </Panel>
+                    </Button>
                     <Button Name="StartMeasurementBtn"
                             Click="OnStartMeasurementClick"
                             Background="#161B22"
@@ -381,9 +419,27 @@
 
         <!-- Bottom Status Bar -->
         <Border Grid.Row="2" Background="#0A0D10" BorderBrush="#1C2127" BorderThickness="0,1,0,0" Padding="12,4">
-            <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Grid.Column="0" Text="{Binding FilePath, FallbackValue='Ready'}" FontSize="11" Foreground="#8B949E" VerticalAlignment="Center"/>
-                <ProgressBar Grid.Column="1" Width="140" Height="6" Value="{Binding AnalysisProgress}" IsVisible="{Binding IsAnalyzing}" Margin="8,0,0,0"/>
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+                <TextBlock Grid.Column="0" Text="{Binding FilePath, FallbackValue='Ready'}" FontSize="11" Foreground="#8B949E" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="1"
+                           Name="PlaybackStatusTextBlock"
+                           Text="{Binding PlaybackStatusText}"
+                           FontSize="11"
+                           Foreground="#58A6FF"
+                           VerticalAlignment="Center"
+                           Margin="12,0,0,0"
+                           IsVisible="{Binding IsPlaybackActive}"/>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
+                    <TextBlock Text="Vol" FontSize="10" Foreground="#8B949E" VerticalAlignment="Center"/>
+                    <Slider Name="PlaybackVolumeSlider"
+                            Minimum="0"
+                            Maximum="1"
+                            Value="{Binding PlaybackVolume, Mode=TwoWay}"
+                            Width="80"
+                            VerticalAlignment="Center"
+                            ToolTip.Tip="Playback volume (does not affect measurements)"/>
+                </StackPanel>
+                <ProgressBar Grid.Column="3" Width="140" Height="6" Value="{Binding AnalysisProgress}" IsVisible="{Binding IsAnalyzing}" Margin="12,0,0,0"/>
             </Grid>
         </Border>
     </Grid>
