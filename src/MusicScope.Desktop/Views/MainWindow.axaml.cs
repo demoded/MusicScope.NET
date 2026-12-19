@@ -15,9 +15,54 @@ public partial class MainWindow : Window
         InitializeComponent();
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        if (DataContext is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
+        base.OnClosed(e);
+    }
+
     private async void OnOpenFileClick(object? sender, RoutedEventArgs e)
     {
-        await OpenAndAnalyzeFileAsync();
+        string? localPath = await PickAudioFileAsync("Open Audio File");
+        if (localPath != null && DataContext is MainViewModel vm)
+        {
+            await vm.LoadFileCommand.ExecuteAsync(localPath);
+        }
+    }
+
+    private async void OnPlayPauseClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm)
+            return;
+
+        if (vm.IsPlaybackActive)
+        {
+            await vm.TogglePlayPauseCommand.ExecuteAsync(null);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(vm.FilePath) && File.Exists(vm.FilePath))
+        {
+            await vm.PlayFileCommand.ExecuteAsync(vm.FilePath);
+            return;
+        }
+
+        string? selectedPath = await PickAudioFileAsync("Open Audio File for Real-Time Playback");
+        if (selectedPath != null)
+        {
+            await vm.PlayFileCommand.ExecuteAsync(selectedPath);
+        }
+    }
+
+    private async void OnStopPlaybackClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is MainViewModel vm)
+        {
+            await vm.StopPlaybackCommand.ExecuteAsync(null);
+        }
     }
 
     private async void OnStartMeasurementClick(object? sender, RoutedEventArgs e)
@@ -33,12 +78,21 @@ public partial class MainWindow : Window
 
     private async Task OpenAndAnalyzeFileAsync()
     {
+        string? localPath = await PickAudioFileAsync("Open Audio File for Analysis");
+        if (localPath != null && DataContext is MainViewModel vm)
+        {
+            await vm.AnalyzeFileCommand.ExecuteAsync(localPath);
+        }
+    }
+
+    private async Task<string?> PickAudioFileAsync(string title)
+    {
         var topLevel = GetTopLevel(this);
-        if (topLevel == null) return;
+        if (topLevel == null) return null;
 
         var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Open Audio File for Analysis",
+            Title = title,
             AllowMultiple = false,
             FileTypeFilter =
             [
@@ -50,11 +104,7 @@ public partial class MainWindow : Window
             ]
         });
 
-        if (files.Count > 0 && DataContext is MainViewModel vm)
-        {
-            string localPath = files[0].Path.LocalPath;
-            await vm.AnalyzeFileCommand.ExecuteAsync(localPath);
-        }
+        return files.Count > 0 ? files[0].Path.LocalPath : null;
     }
 
     private async void OnExportReportClick(object? sender, RoutedEventArgs e)
