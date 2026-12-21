@@ -224,4 +224,102 @@ public class PlaybackUiTests
                 File.Delete(tempFile);
         }
     }
+
+    private sealed class SyncPipeLikeDecoder : IAudioDecoder
+    {
+        private readonly AudioFileInfo _info;
+        private readonly float[] _chunk;
+        private readonly TaskCompletionSource _gate;
+        public bool? WasOnUiThread { get; private set; }
+        public TaskCompletionSource MidStreamReached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public SyncPipeLikeDecoder(AudioFileInfo info, float[] chunk, TaskCompletionSource gate)
+        {
+            _info = info;
+            _chunk = chunk;
+            _gate = gate;
+        }
+
+        public Task<AudioFileInfo> ProbeAsync(string filePath, CancellationToken ct = default) =>
+            Task.FromResult(_info);
+
+        public Task DecodeAsync(string filePath, AudioChunkDecodedHandler onChunkDecoded, CancellationToken ct = default) =>
+            DecodeAsync(_info, onChunkDecoded, ct);
+
+        public async Task DecodeAsync(AudioFileInfo probedInfo, AudioChunkDecodedHandler onChunkDecoded, CancellationToken ct = default)
+        {
+            WasOnUiThread = Dispatcher.UIThread.CheckAccess();
+
+            // Simulate synchronously-completed pipe reads (Linux AnonymousPipeClientStream behavior)
+            // long enough to cross the 25 ms UI snapshot throttle before blocking on the gate.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            onChunkDecoded(_chunk, probedInfo.ChannelCount, probedInfo.SampleRate, 0.25).GetAwaiter().GetResult();
+            while (sw.ElapsedMilliseconds < 40)
+            {
+                Thread.SpinWait(1000);
+            }
+            onChunkDecoded(_chunk, probedInfo.ChannelCount, probedInfo.SampleRate, 0.5).GetAwaiter().GetResult();
+
+            MidStreamReached.TrySetResult();
+            await _gate.Task.WaitAsync(ct);
+
+            onChunkDecoded(_chunk, probedInfo.ChannelCount, probedInfo.SampleRate, 1.0).GetAwaiter().GetResult();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task MainViewModel_AnalyzeFileAsync_RunsOffUiThreadAndPublishesLiveSnapshots()
+    {
+        string tempFile = Path.Combine(Path.GetTempPath(), $"musicscope_analyze_{Guid.NewGuid():N}.wav");
+        await File.WriteAllBytesAsync(tempFile, [0]);
+        try
+        {
+            const int frames = 4096;
+            float[] chunk = new float[frames * 2];
+            for (int f = 0; f < frames; f++)
+            {
+                float s = 0.5f * MathF.Sin(2f * MathF.PI * 1000f * f / 44100f);
+                chunk[f * 2] = s;
+                chunk[f * 2 + 1] = s;
+            }
+
+            var info = new AudioFileInfo
+            {
+                FilePath = tempFile,
+                FormatName = "WAV",
+                SampleRate = 44100,
+                ChannelCount = 2,
+                BitDepth = 16,
+                Duration = TimeSpan.FromSeconds(1.0)
+            };
+
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decoder = new SyncPipeLikeDecoder(info, chunk, gate);
+            using var vm = new MainViewModel(decoder, new StubAudioOutput());
+
+            var analyzeTask = vm.AnalyzeFileAsync(tempFile);
+            await decoder.MidStreamReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // UI thread must be free to run posted snapshots while decoding is still blocked on the gate.
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.False(decoder.WasOnUiThread);
+            Assert.True(vm.IsAnalyzing);
+            Assert.Equal(50.0, vm.AnalysisProgress, precision: 2);
+            Assert.True(vm.TruePeakLeft > -10.0);
+
+            gate.TrySetResult();
+            await analyzeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.False(vm.IsAnalyzing);
+            Assert.NotNull(vm.CurrentReport);
+            Assert.Equal(100.0, vm.AnalysisProgress, precision: 2);
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+                File.Delete(tempFile);
+        }
+    }
 }

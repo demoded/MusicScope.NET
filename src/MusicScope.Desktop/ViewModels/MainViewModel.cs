@@ -397,26 +397,44 @@ public partial class MainViewModel : ViewModelBase, IDisposable
             var info = await _decoder.ProbeAsync(path, ct);
             ApplyAudioFileInfo(info);
 
+            string trackTitle = TrackTitle;
             var engine = new AudioAnalysisEngine(info.SampleRate, info.ChannelCount, info.TotalFrames, SelectedAnalysisMode);
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             long lastUiUpdateMs = 0;
+            int uiUpdatePending = 0;
 
-            await _decoder.DecodeAsync(info, (chunk, channels, sRate, progress) =>
+            var report = await Task.Run(async () =>
             {
-                engine.ProcessAudioBlock(chunk.Span);
-
-                long now = sw.ElapsedMilliseconds;
-                if (now - lastUiUpdateMs >= 25) // ~40 FPS real-time visual update
+                await _decoder.DecodeAsync(info, (chunk, channels, sRate, progress) =>
                 {
-                    lastUiUpdateMs = now;
-                    var snapshot = engine.GetRealtimeSnapshot(progress);
-                    Dispatcher.UIThread.Post(() => UpdateFromSnapshot(snapshot));
-                }
-                return Task.CompletedTask;
+                    engine.ProcessAudioBlock(chunk.Span);
+
+                    long now = sw.ElapsedMilliseconds;
+                    if (now - lastUiUpdateMs >= 25 && Interlocked.Exchange(ref uiUpdatePending, 1) == 0) // ~40 FPS real-time visual update
+                    {
+                        lastUiUpdateMs = now;
+                        var snapshot = engine.GetRealtimeSnapshot(progress);
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            try
+                            {
+                                if (!ct.IsCancellationRequested && IsAnalyzing)
+                                    UpdateFromSnapshot(snapshot);
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref uiUpdatePending, 0);
+                            }
+                        });
+                    }
+                    return Task.CompletedTask;
+                }, ct).ConfigureAwait(false);
+
+                ct.ThrowIfCancellationRequested();
+                return engine.GenerateReport(trackTitle, path, info.FormatName, info.Duration, info.BitDepth);
             }, ct);
 
-            var report = engine.GenerateReport(TrackTitle, path, info.FormatName, info.Duration, info.BitDepth);
             CurrentReport = report;
             completed = true;
             await Dispatcher.UIThread.InvokeAsync(() => UpdateFromReport(report, completed: true));
