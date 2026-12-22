@@ -920,6 +920,6 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         {
             return $"v{v.Major}.{v.Minor}.{v.Build}";
         }
-        return "v1.6.0";
+        return "v1.6.1";
     }
 }
