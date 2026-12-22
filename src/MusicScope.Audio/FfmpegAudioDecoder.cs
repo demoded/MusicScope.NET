@@ -74,8 +74,8 @@ public sealed partial class FfmpegAudioDecoder : IAudioDecoder
         using var process = new Process { StartInfo = psi };
         process.Start();
 
-        string output = await process.StandardError.ReadToEndAsync(ct);
-        await process.WaitForExitAsync(ct);
+        string output = await process.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
+        await process.WaitForExitAsync(ct).ConfigureAwait(false);
 
         double sampleRate = 44100.0;
         int channels = 2;
@@ -135,8 +135,8 @@ public sealed partial class FfmpegAudioDecoder : IAudioDecoder
         AudioChunkDecodedHandler onChunkDecoded,
         CancellationToken ct = default)
     {
-        AudioFileInfo info = await ProbeAsync(filePath, ct);
-        await DecodeAsync(info, onChunkDecoded, ct);
+        AudioFileInfo info = await ProbeAsync(filePath, ct).ConfigureAwait(false);
+        await DecodeAsync(info, onChunkDecoded, ct).ConfigureAwait(false);
     }
 
     public async Task DecodeAsync(
@@ -169,7 +169,7 @@ public sealed partial class FfmpegAudioDecoder : IAudioDecoder
         try
         {
             int bytesRead;
-            while ((bytesRead = await stdout.ReadAsync(rawBuffer.AsMemory(0, byteBufferSize), ct)) > 0)
+            while ((bytesRead = await stdout.ReadAsync(rawBuffer.AsMemory(0, byteBufferSize), ct).ConfigureAwait(false)) > 0)
             {
                 int floatCount = bytesRead / sizeof(float);
                 if (floatCount == 0)
@@ -182,10 +182,10 @@ public sealed partial class FfmpegAudioDecoder : IAudioDecoder
                     ? Math.Min(1.0, (double)totalSamplesRead / expectedTotalSamples)
                     : 0.0;
 
-                await onChunkDecoded(floatBuffer.AsMemory(0, floatCount), info.ChannelCount, info.SampleRate, progress);
+                await onChunkDecoded(floatBuffer.AsMemory(0, floatCount), info.ChannelCount, info.SampleRate, progress).ConfigureAwait(false);
             }
 
-            await process.WaitForExitAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
